@@ -3,7 +3,9 @@
 
 New layouts stay entirely inside the previous application area, preserving NVS,
 PHY, the bootloader and the exact SPIFFS geometry. First setup requires a full
-verified backup. USB maintenance restarts the ESP32. No erase-chip operation.
+verified backup. Updates and boot selection default to no recovery backup;
+--backup enables one. Image/readback and protected-region checks always run.
+USB maintenance restarts the ESP32. No erase-chip operation.
 """
 import argparse
 import hashlib
@@ -21,6 +23,7 @@ from voice_pe_firmware import encode_partitions, partitions, project_name, image
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = {'xiao': 'XIAO ESP32-S3', 'amoled-v2': 'Waveshare AMOLED 1.8 V2'}
+OPTIONAL_UPDATE_BACKUPS = True
 RNBO_BOARDS = {'xiao': 'xiao', 'amoled-v2': 'amoled'}
 
 
@@ -92,11 +95,13 @@ def inspect(chip, board):
     return dict(board=board, rate=apps[selected]['rate'], selected=selected, apps=apps)
 
 
-def select(chip, esptool, board, role, backup, mac):
+def select(chip, esptool, board, role, backup, mac, *, backup_flash=False):
+    if type(backup_flash) is not bool: raise ValueError('Backup must be true or false')
     info = inspect(chip, board)
     if info['selected'] == role: return dict(**info, changed=False)
     ota = chip.read_flash(0x300000, 8192); offset, data = ota_selection(ota, int(role == 'rnbo'))
-    folder = private_folder(backup, mac); save_region(chip, folder, 'ota-before.bin', 0x300000, 8192)
+    folder = private_folder(backup, mac)
+    if backup_flash: save_region(chip, folder, 'ota-before.bin', 0x300000, 8192)
     flash = 0x800000 if board == 'xiao' else 0x1000000
     ranges = [(0, 0x300000), (0x300000 + 4096 - offset, 4096), (0x302000, flash - 0x302000)]
     before = [chip.flash_md5sum(*r) for r in ranges]
@@ -105,7 +110,7 @@ def select(chip, esptool, board, role, backup, mac):
     if active_slot(chip.read_flash(0x300000, 8192)) != int(role == 'rnbo'):
         raise ValueError('Boot selection verification failed')
     if before != [chip.flash_md5sum(*r) for r in ranges]: raise ValueError('Protected flash changed')
-    return dict(board=board, rate=info['apps'][role]['rate'], selected=role, changed=True, backup=str(folder))
+    return dict(board=board, rate=info['apps'][role]['rate'], selected=role, changed=True, backup=str(folder) if backup_flash else None)
 
 
 def setup(chip, esptool, board, synth, rnbo, backup, mac):
@@ -167,7 +172,8 @@ def setup(chip, esptool, board, synth, rnbo, backup, mac):
                 layout=plan, status='setup_verified')
 
 
-def update(chip, esptool, board, role, data, backup, mac):
+def update(chip, esptool, board, role, data, backup, mac, *, backup_flash=False):
+    if type(backup_flash) is not bool: raise ValueError('Backup must be true or false')
     info = inspect(chip, board)
     rate=image_rate(data,board)
     if role not in ('synthdef', 'rnbo'): raise ValueError('Choose the runtime to update')
@@ -179,26 +185,26 @@ def update(chip, esptool, board, role, data, backup, mac):
     other = 'rnbo' if role == 'synthdef' else 'synthdef'
     untouched = info['apps'][other]
     folder = private_folder(backup, mac)
-    old_app = save_region(chip, folder, 'application-before.bin', target['offset'], target['capacity'])
-    old_ota = save_region(chip, folder, 'ota-before.bin', 0x300000, 8192)
+    old_app = save_region(chip, folder, 'application-before.bin', target['offset'], target['capacity']) if backup_flash else None
+    old_ota = save_region(chip, folder, 'ota-before.bin', 0x300000, 8192) if backup_flash else None
     record = dict(board=board, mac=mac, operation='update', engine=role,
-                  previous_selection=info['selected'], application_backup=old_app,
+                  previous_selection=info['selected'], backup_requested=backup_flash, application_backup=old_app,
                   ota_backup=old_ota, target_sha256=hashlib.sha256(data).hexdigest())
     receipt = folder / 'operation.json'
     def journal(status):
         record['status'] = status; receipt.write_text(json.dumps(record, indent=2) + '\n'); os.chmod(receipt, 0o600)
-    journal('backup_verified')
+    journal('backup_verified' if backup_flash else 'backup_skipped')
     ranges = [(0, 0x10000), (untouched['offset'], untouched['capacity']),
               (0x302000, (0x800000 if board == 'xiao' else 0x1000000) - 0x302000)]
     before = [chip.flash_md5sum(*r) for r in ranges]
     # Keep the other already-verified runtime selected during the write. A
     # power failure in this application's update can still boot its companion.
-    select(chip, esptool, board, other, backup, mac)
+    select(chip, esptool, board, other, backup, mac, backup_flash=backup_flash)
     path = stage(folder, role + '-update.bin', data)
     journal('writing')
     write(chip, esptool, target['offset'], path, data)
     if before != [chip.flash_md5sum(*r) for r in ranges]: raise ValueError('Protected flash changed during app update')
-    selected = select(chip, esptool, board, info['selected'], backup, mac)
+    selected = select(chip, esptool, board, info['selected'], backup, mac, backup_flash=backup_flash)
     journal('updated_verified')
     applications = dict(info['apps'])
     applications[role] = dict(target, bytes=len(data), project=identities(board)[role],rate=rate,
@@ -209,7 +215,7 @@ def update(chip, esptool, board, role, data, backup, mac):
     # A staged rate change may temporarily leave different app rates. Keep the
     # per-app facts, but disable automatic routing until both images match.
     save_inventory(backup, mac, common_rate, applications, board=board)
-    return dict(updated=role, selected=selected['selected'], verified=True, backup=str(folder),
+    return dict(updated=role, selected=selected['selected'], verified=True, backup=str(folder) if backup_flash else None, receipt=str(receipt),
                 app_sha256=hashlib.sha256(data).hexdigest())
 
 
@@ -261,6 +267,7 @@ def main():
     parser.add_argument('--board', required=True, choices=('voice-pe', *MODELS))
     parser.add_argument('--mac'); parser.add_argument('--port')
     parser.add_argument('--synthdef-build', type=Path); parser.add_argument('--rnbo-build', type=Path)
+    parser.add_argument('--backup', action='store_true', help='Back up changed flash before update/selection (default: off); initial pairing retains its separate full recovery step')
     parser.add_argument('--engine', choices=('synthdef', 'rnbo'), help='Runtime to update')
     parser.add_argument('--live', action='store_true', help='Read-only runtime status without entering the ROM loader')
     args = parser.parse_args()
@@ -312,9 +319,9 @@ def main():
                 chip.change_baud(3000000)
                 backup = ROOT / 'build/host/private/dual-apps'
                 if args.action == 'setup': result = setup(chip, esptool, args.board, *images, backup, args.mac)
-                elif args.action == 'update': result = update(chip, esptool, args.board, args.engine, images[0 if args.engine == 'synthdef' else 1], backup, args.mac)
+                elif args.action == 'update': result = update(chip, esptool, args.board, args.engine, images[0 if args.engine == 'synthdef' else 1], backup, args.mac, backup_flash=args.backup)
                 elif args.action == 'status': result = inspect(chip, args.board)
-                else: result = select(chip, esptool, args.board, args.action, backup, args.mac)
+                else: result = select(chip, esptool, args.board, args.action, backup, args.mac, backup_flash=args.backup)
                 print(json.dumps(result, indent=2))
             finally:
                 original = sys.exc_info()[0]

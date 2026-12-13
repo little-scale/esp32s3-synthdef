@@ -156,6 +156,22 @@ class MigrationTests(unittest.TestCase):
             reject_dual_app_overwrite(encode_partitions(dual.legacy_layout(board)))
         reject_dual_app_overwrite(b'\xff' * 4096)
 
+    def test_update_backups_are_optional_and_default_off(self):
+        for requested in (False, True):
+            with self.subTest(backup=requested):
+                chip, tool, synth, rnbo, _, _ = self.setup_pair('xiao')
+                existing=set(self.root.rglob('*-before.bin'))
+                updated=app(dual.identities('xiao')['rnbo'], b'XIAO ESP32-S3 updated')
+                options={'backup_flash':True} if requested else {}
+                result=dual.update(chip,tool,'xiao','rnbo',updated,self.root,'001122334455',**options)
+                new=set(self.root.rglob('*-before.bin'))-existing
+                self.assertEqual(bool(new),requested)
+                self.assertEqual(bool(result['backup']),requested)
+                self.assertTrue(result['verified'])
+                record=json.loads(Path(result['receipt']).read_text())
+                self.assertEqual(record['backup_requested'],requested)
+                self.assertEqual(record['application_backup'] is not None,requested)
+
     def test_each_runtime_update_preserves_companion_settings_storage_and_selection(self):
         for role in ('synthdef', 'rnbo'):
             with self.subTest(role=role):
